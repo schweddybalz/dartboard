@@ -61,7 +61,10 @@ class AroundTheClockMode(BaseMode):
         new_target = target + advance
         # Cap at max — don't skip past the finish line, just reach it
         max_t = self._max_target()
-        if new_target > max_t:
+        if self.include_bull and target <= 20 and new_target > 20:
+            # Bull comes right after 20 — there is no 21–24 to aim at
+            new_target = 25
+        elif new_target > max_t:
             new_target = max_t + 1  # triggers win below
         self._target[pid] = new_target
         scores[pid] = new_target

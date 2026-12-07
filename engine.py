@@ -1,6 +1,7 @@
 """
 Game Engine – orchestrates active game state, delegates to mode plugins.
 """
+import copy
 import importlib
 import pkgutil
 from pathlib import Path
@@ -125,9 +126,14 @@ class GameEngine:
         if not self._state or self._state["game_over"]:
             raise ValueError("No active game")
 
-        # Push undo snapshot
-        import copy
-        self._history.append(copy.deepcopy(self._state))
+        # Push undo snapshot — state AND mode instance (modes keep their own
+        # internal state: cricket marks, limbo bar, killer lives, etc.)
+        self._history.append({
+            "state": copy.deepcopy(self._state),
+            "mode": copy.deepcopy(self._mode_instance),
+            "pending_turn": self._pending_turn,
+            "dart_id": None,   # filled in once the dart row is written
+        })
 
         state = self._state
         players = state["players"]
@@ -159,8 +165,8 @@ class GameEngine:
         }
         state["darts_this_turn"].append(dart_record)
 
-        # Persist dart to DB
-        self.db.record_dart(
+        # Persist dart to DB (remember its id so undo can remove it)
+        self._history[-1]["dart_id"] = self.db.record_dart(
             state["game_id"], current_player["id"],
             state["turn_number"], dart_num,
             segment, ring, result.get("scored", raw_score)
@@ -254,11 +260,15 @@ class GameEngine:
     def undo(self) -> dict:
         if not self._history:
             raise ValueError("Nothing to undo")
-        self._state = self._history.pop()
+        snap = self._history.pop()
+        was_over = self._state.get("game_over")
+        self._state = snap["state"]
+        self._mode_instance = snap["mode"]
         self._pending_turn = False
-        # Re-sync mode instance scores from restored state
-        if hasattr(self._mode_instance, "restore_state"):
-            self._mode_instance.restore_state(self._state)
+        if snap.get("dart_id"):
+            self.db.delete_dart(snap["dart_id"])
+        if was_over and not self._state.get("game_over"):
+            self.db.reopen_game(self._state["game_id"])
         return self._public_state()
 
     def override_score(self, player_id: str, new_score: int, reason: str) -> dict:

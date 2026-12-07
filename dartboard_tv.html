@@ -1249,6 +1249,10 @@ function handleEvent(event, payload) {
         if (el) el.remove();
       });
       if (_limboLifeTimer) { clearTimeout(_limboLifeTimer); _limboLifeTimer = null; }
+      // Previous game's "X wins!" toast is shown for ~100s — clear it now
+      if (announcementTimer) { clearTimeout(announcementTimer); announcementTimer = null; }
+      const _oldToast = document.getElementById('tvToast');
+      if (_oldToast) { _oldToast.style.opacity = '0'; _oldToast.style.display = 'none'; }
       // Load alltime stats for all players in background
       if (state && state.players) {
         loadAllTimeStats(state.players.map(p => p.id));

@@ -232,13 +232,26 @@ class Database:
             )
 
     def record_dart(self, game_id: str, player_id: str, turn: int, dart_num: int,
-                    segment: int, ring: str, score: int):
+                    segment: int, ring: str, score: int) -> str:
+        dart_id = str(uuid.uuid4())
         with self._conn() as conn:
             conn.execute(
                 "INSERT INTO darts VALUES (?,?,?,?,?,?,?,?,?)",
-                (str(uuid.uuid4()), game_id, player_id, turn, dart_num,
+                (dart_id, game_id, player_id, turn, dart_num,
                  segment, ring, score, datetime.utcnow().isoformat())
             )
+        return dart_id
+
+    def delete_dart(self, dart_id: str):
+        with self._conn() as conn:
+            conn.execute("DELETE FROM darts WHERE id=?", (dart_id,))
+
+    def reopen_game(self, game_id: str):
+        """Undo of a game-winning dart: mark the game as in progress again."""
+        with self._conn() as conn:
+            conn.execute(
+                "UPDATE games SET winner_id=NULL, ended_at=NULL, state=NULL WHERE id=?",
+                (game_id,))
 
     def record_override(self, game_id: str, player_id: str,
                         old_score: int, new_score: int, reason: str):
