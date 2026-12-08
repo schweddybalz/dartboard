@@ -1,0 +1,7 @@
+{
+  "_note": "twenty_px = rough image position (1920x1080 frame) of the printed '20' for each camera. It only has to be within about half a segment; off-frame values are fine. Update it if a camera is moved or rotated.",
+  "cameras": {
+    "0": {"twenty_px": [1879, 679]},
+    "1": {"twenty_px": [-40, 580]}
+  }
+}

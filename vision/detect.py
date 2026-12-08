@@ -1,0 +1,132 @@
+"""Dart tip detection from a clean frame + a dart frame, using a calibrated homography."""
+import math
+import numpy as np
+import cv2
+
+from . import board
+from .calib import project
+
+def align(clean, cur, H, scale=0.5):
+    """The board/cameras shift a few px when a dart lands: warp cur onto clean (homography, board area only)."""
+    g0 = cv2.cvtColor(cv2.resize(clean, None, fx=scale, fy=scale), cv2.COLOR_BGR2GRAY).astype(np.float32)
+    g1 = cv2.cvtColor(cv2.resize(cur, None, fx=scale, fy=scale), cv2.COLOR_BGR2GRAY).astype(np.float32)
+    S = np.diag([scale, scale, 1.0])
+    reg = board_region(S @ H, g0.shape, r=225)
+    W = np.eye(3, dtype=np.float32)
+    try:
+        _, W = cv2.findTransformECC(g0, g1, W, cv2.MOTION_HOMOGRAPHY,
+                                    (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 100, 1e-5), reg, 5)
+    except cv2.error:
+        return cur
+    Wf = np.linalg.inv(S) @ W.astype(np.float64) @ S
+    out = cv2.warpPerspective(cur, Wf, (cur.shape[1], cur.shape[0]), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE)
+    # lighting/auto-exposure drifts between frames: divide out a smooth per-channel gain field
+    sm = 0.125
+    a = cv2.resize(clean, None, fx=sm, fy=sm, interpolation=cv2.INTER_AREA).astype(np.float32) + 4
+    b = cv2.resize(out, None, fx=sm, fy=sm, interpolation=cv2.INTER_AREA).astype(np.float32) + 4
+    ratio = np.dstack([cv2.medianBlur(np.clip(b[..., c] / a[..., c] * 64, 0, 255).astype(np.uint8), 9) for c in range(3)]).astype(np.float32) / 64
+    ratio = cv2.GaussianBlur(cv2.resize(ratio, (cur.shape[1], cur.shape[0])), (0, 0), 8)
+    return np.clip(out.astype(np.float32) / np.maximum(ratio, 0.2), 0, 255).astype(np.uint8)
+
+def dart_mask(clean, cur, H, thr=28):
+    cur = align(clean, cur, H)
+    d = cv2.absdiff(cv2.GaussianBlur(clean, (5, 5), 0), cv2.GaussianBlur(cur, (5, 5), 0)).max(axis=2)
+    m = (d > thr).astype(np.uint8) * 255
+    m &= board_region(H, m.shape, r=235)
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+    return m, d
+
+def board_region(H, shape, r=230):
+    t = np.linspace(0, 2 * np.pi, 180)
+    p = project(H, np.c_[r * np.cos(t), r * np.sin(t)]).astype(np.int32)
+    reg = np.zeros(shape[:2], np.uint8)
+    cv2.fillPoly(reg, [p], 255)
+    return reg
+
+def find_darts(mask, H, max_cands=3):
+    """Candidate darts in one camera, best first: list of (tip_px, axis_dir, score)."""
+    n, lab, stats, cent = cv2.connectedComponentsWithStats(mask)
+    reg = board_region(H, mask.shape, r=172)        # the tip has to be on the scoring area (or close)
+    out = []
+    for i in range(1, n):
+        area = stats[i, cv2.CC_STAT_AREA]
+        if area < 150: continue
+        ys, xs = np.nonzero(lab == i)
+        pts = np.c_[xs, ys].astype(np.float64)
+        mu = pts.mean(0)
+        _, sv, Vt = np.linalg.svd(pts - mu, full_matrices=False)
+        elong = sv[0] / max(sv[1], 1e-6)
+        d = Vt[0]
+        if d[1] < 0: d = -d                         # axis points down the image, toward the board
+        if elong > 2.5 and abs(math.degrees(math.atan2(d[0], d[1]))) > 40:
+            continue                                # long and lying flat: wire/edge residue, not a dart
+        t = (pts - mu) @ d
+        perp = np.abs((pts - mu) @ np.array([-d[1], d[0]]))
+        near = perp <= np.percentile(perp, 60) + 2
+        tip = pts[np.argmax(np.where(near, t, -1e9))]
+        x, y = int(round(tip[0])), int(round(tip[1]))
+        on_board = 0 <= y < mask.shape[0] and 0 <= x < mask.shape[1] and reg[y, x] > 0
+        if not on_board and math.hypot(*project(np.linalg.inv(H), [tip])[0]) > 200: continue
+        out.append((tip, d, area * min(elong, 8)))
+    out.sort(key=lambda c: -c[2])
+    return out[:max_cands]
+
+def jacobian(H, p, e=0.5):
+    """d(image px)/d(board mm) at board point p."""
+    p = np.asarray(p, float)
+    a = project(H, [p, p + [e, 0], p + [0, e]])
+    return np.c_[(a[1] - a[0]) / e, (a[2] - a[0]) / e]
+
+def fuse(cands_by_cam, Hs, agree_mm=20.0):
+    """Pick one candidate per camera so the cameras agree; average their board positions.
+    Returns (x_mm, y_mm, used) or None."""
+    pts = {c: [project(np.linalg.inv(Hs[c]), [t])[0] for t, _, _ in cands] for c, cands in cands_by_cam.items()}
+    cams = [c for c in pts if pts[c]]
+    if not cams: return None
+    if len(cams) == 1:
+        p = pts[cams[0]][0]; return p[0], p[1], {cams[0]: 0}
+    c0, c1 = cams[:2]
+    s0 = [c[2] / cands_by_cam[c0][0][2] for c in cands_by_cam[c0]]
+    s1 = [c[2] / cands_by_cam[c1][0][2] for c in cands_by_cam[c1]]
+    pairs = [(s0[i] + s1[j], i, j) for i, a in enumerate(pts[c0]) for j, b in enumerate(pts[c1])
+             if np.linalg.norm(a - b) <= agree_mm]
+    if pairs:
+        _, i, j = max(pairs)
+        # weight each camera by how precisely it sees that spot: tip pixel error (larger along the
+        # dart axis than across it) pushed through the local board<-image Jacobian
+        infos, wsum = [], np.zeros(2)
+        for c, k in ((c0, i), (c1, j)):
+            tip, ax, _ = cands_by_cam[c][k]
+            Ji = np.linalg.inv(jacobian(Hs[c], pts[c][k]))           # image px -> board mm
+            perp = np.array([-ax[1], ax[0]])
+            S_img = 4.0 ** 2 * np.outer(ax, ax) + 1.5 ** 2 * np.outer(perp, perp)
+            w = 1.0 / np.sqrt(np.linalg.det(Ji @ S_img @ Ji.T))      # 1 / error-ellipse area
+            infos.append(w); wsum += w * pts[c][k]
+        p = wsum / sum(infos)
+        return p[0], p[1], {c0: i, c1: j}
+    # cameras disagree: trust the camera whose best blob stands out most from its other blobs
+    dom = lambda c: cands_by_cam[c][0][2] / sum(x[2] for x in cands_by_cam[c])
+    c = max((c0, c1), key=dom); p = pts[c][0]
+    return p[0], p[1], {c: 0, "low_confidence": True}
+
+def score_px(H, tip):
+    x, y = project(np.linalg.inv(H), [tip])[0]
+    return (x, y), board.score(x, y)
+
+
+def detect(refs, frames, Hs):
+    """refs/frames/Hs: dicts keyed by camera id. refs = frames with no new dart.
+    Returns dict(x_mm, y_mm, segment, ring, label, low_confidence) or None."""
+    cands = {}
+    for c in frames:
+        m, _ = dart_mask(refs[c], frames[c], Hs[c])
+        cands[c] = find_darts(m, Hs[c])
+    f = fuse(cands, Hs)
+    if not f:
+        return None
+    x, y, used = f
+    seg, ring = board.score(x, y)
+    return {"x_mm": float(x), "y_mm": float(y), "segment": seg, "ring": ring,
+            "label": board.label(seg, ring), "low_confidence": bool(used.get("low_confidence")),
+            "candidates": cands}
