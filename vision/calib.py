@@ -22,23 +22,63 @@ def ring_mask(img):
     m = ((red | green) * 255).astype(np.uint8)
     return cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
 
-def initial_guess(img, hint_deg):
+def fit_outer(cnts, shape, margin=4):
+    """Ellipse through the outside of the ring pieces. Points on the image border are dropped,
+    so a board that runs off the edge of the frame still fits correctly."""
+    hull = cv2.convexHull(np.vstack(cnts))[:, 0, :].astype(np.float64)
+    pts = []
+    for a, b in zip(hull, np.roll(hull, -1, axis=0)):
+        n = max(int(np.hypot(*(b - a)) / 4), 1)
+        pts.append(a + (b - a) * np.linspace(0, 1, n, endpoint=False)[:, None])
+    pts = np.vstack(pts)
+    h, w = shape[:2]
+    keep = (pts[:, 0] > margin) & (pts[:, 0] < w - 1 - margin) & (pts[:, 1] > margin) & (pts[:, 1] < h - 1 - margin)
+    if keep.sum() >= 20:
+        pts = pts[keep]
+    pts = pts.astype(np.float32)
+    # RANSAC: stray coloured things in the background can pull the hull out of shape
+    rng = np.random.default_rng(0)
+    best, best_in = None, None
+    for _ in range(300):
+        sample = pts[rng.choice(len(pts), 6, replace=False)]
+        try:
+            (cx, cy), (w, h), a = cv2.fitEllipse(sample)
+        except cv2.error:
+            continue
+        if not (w > 50 and h > 20 and np.isfinite([cx, cy, w, h]).all()):
+            continue
+        ta = math.radians(a)
+        dx, dy = pts[:, 0] - cx, pts[:, 1] - cy
+        u = dx * math.cos(ta) + dy * math.sin(ta); v = -dx * math.sin(ta) + dy * math.cos(ta)
+        r = np.hypot(u / (w / 2), v / (h / 2))
+        inl = np.abs(r - 1) < 0.02
+        if best_in is None or inl.sum() > best_in.sum():
+            best, best_in = (cx, cy, w, h, a), inl
+    if best_in is not None and best_in.sum() >= 0.5 * len(pts):
+        pts = pts[best_in]
+    return cv2.fitEllipse(pts)
+
+def initial_guess(img, hint_deg, drop=None):
     """Rough board->image homography from the coloured rings: outer double ring ellipse + bull blob,
     rectified with the pole/polar trick so perspective is mostly right from the start."""
     m = ring_mask(img)
     cnts, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-    cnts = [c for c in cnts if cv2.contourArea(c) > 300]
+    cnts = sorted([c for c in cnts if cv2.contourArea(c) > 300], key=cv2.contourArea, reverse=True)
+    if drop is not None:            # leave one blob out (something coloured that isn't the board)
+        cnts = cnts[:drop] + cnts[drop + 1:]
     big = max(cv2.contourArea(c) for c in cnts)
     use = [c for c in cnts if cv2.contourArea(c) > 0.15 * big]      # big ring pieces only
-    for _ in range(3):
-        (cx, cy), (w, h), a = cv2.fitEllipse(cv2.convexHull(np.vstack(use)))
+    if big > 0.5 * sum(cv2.contourArea(c) for c in use):
+        use = [max(cnts, key=cv2.contourArea)]   # rings came out as one piece: start from that alone
+    for _ in range(4):
+        (cx, cy), (w, h), a = fit_outer(use, img.shape)
         ta = math.radians(a)
         def nrad(c):
             mx, my = c[:, 0, :].mean(0) - (cx, cy)
             u = mx * math.cos(ta) + my * math.sin(ta); v = -mx * math.sin(ta) + my * math.cos(ta)
             return math.hypot(u / (w / 2), v / (h / 2))
         use = [c for c in cnts if nrad(c) < 1.12]
-    (cx, cy), (w, h), a = cv2.fitEllipse(cv2.convexHull(np.vstack(use)))
+    (cx, cy), (w, h), a = fit_outer(use, img.shape)
     ta = math.radians(a)
     # bull = biggest coloured blob near the middle
     red, green = colour_masks(img)
@@ -92,7 +132,7 @@ def to_gray(img):
     g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).astype(np.float32)
     return g
 
-def rotation_search(img, H, hint_pt, span=180, step=1.0):
+def rotation_search(img, H, hint_pt, span=180, step=1.0, return_score=False):
     """Board rotation is only known roughly from the hint; pick the best-correlating rotation."""
     s = 1.0; tmpl, c = board.template(s=s)
     T = np.array([[1 / s, 0, -c / s], [0, 1 / s, -c / s], [0, 0, 1]])
@@ -111,7 +151,8 @@ def rotation_search(img, H, hint_pt, span=180, step=1.0):
     top = max(r[0] for r in res)
     n = len(res)
     peaks = [res[i] for i in range(n) if res[i][0] > 0.8 * top and res[i][0] >= res[i - 1][0] and res[i][0] >= res[(i + 1) % n][0]]
-    return min(peaks, key=lambda r: np.linalg.norm(project(r[1], [[0, -185]])[0] - hint_pt))[1]
+    best = min(peaks, key=lambda r: np.linalg.norm(project(r[1], [[0, -185]])[0] - hint_pt))
+    return (best[1], best[0]) if return_score else best[1]
 
 def rot(deg):
     t = math.radians(deg)
@@ -167,9 +208,28 @@ def calibrate(img, twenty_px):
     Returns (H board-mm -> image-px, correlation score 0..1)."""
     hint = np.asarray(twenty_px, float)
     bx, by = img.shape[1] / 2, img.shape[0] / 2
-    H0 = initial_guess(img, math.degrees(math.atan2(hint[1] - by, hint[0] - bx)))
-    H0 = rotation_search(img, H0, hint)
-    H, cc = refine(img, H0)
+    hint_deg = math.degrees(math.atan2(hint[1] - by, hint[0] - bx))
+
+    def rough(drop=None):
+        try:
+            return rotation_search(img, initial_guess(img, hint_deg, drop), hint, return_score=True)
+        except (cv2.error, RuntimeError, ValueError):
+            return None, -1.0
+
+    H0, c0 = rough()
+    H, cc = refine(img, H0) if H0 is not None else (None, -1.0)
+    if cc < 0.75:
+        # something else red/green in view (a light, a box) probably threw off the ring fit:
+        # leave out each of the larger blobs in turn, keep the best rough fit, and refine that
+        print("  first fit looked poor; retrying without stray coloured blobs (can take a minute or two)...", flush=True)
+        tries = [rough(k) for k in range(12)]
+        Hk, ck = max(tries, key=lambda t: t[1])
+        if Hk is not None and ck > c0:
+            Hr, cr = refine(img, Hk)
+            if cr > cc:
+                H, cc = Hr, cr
+    if H is None:
+        raise RuntimeError("calibration failed: board not found")
     return pick_20(H, hint), cc
 
 def recheck(img, H):
