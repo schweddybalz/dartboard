@@ -6,19 +6,34 @@ import cv2
 from . import board
 from .calib import project
 
-def align(clean, cur, H, scale=0.5):
-    """The board/cameras shift a few px when a dart lands: warp cur onto clean (homography, board area only)."""
+def _ecc(clean, cur, H, scale, Wf):
     g0 = cv2.cvtColor(cv2.resize(clean, None, fx=scale, fy=scale), cv2.COLOR_BGR2GRAY).astype(np.float32)
     g1 = cv2.cvtColor(cv2.resize(cur, None, fx=scale, fy=scale), cv2.COLOR_BGR2GRAY).astype(np.float32)
     S = np.diag([scale, scale, 1.0])
     reg = board_region(S @ H, g0.shape, r=225)
-    W = np.eye(3, dtype=np.float32)
+    W = (S @ Wf @ np.linalg.inv(S)).astype(np.float32)
+    cc, W = cv2.findTransformECC(g0, g1, W, cv2.MOTION_HOMOGRAPHY,
+                                 (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 100, 1e-5), reg, 5)
+    return cc, np.linalg.inv(S) @ W.astype(np.float64) @ S
+
+def align(clean, cur, H):
+    """The board (and cameras) move when darts go in or come out - shifts and small rotations.
+    Find the homography that maps the reference frame onto cur over the board area and warp
+    cur back onto the reference. Returns (aligned cur, Wf: ref px -> cur px)."""
+    Wf, cc = np.eye(3), -1.0
     try:
-        _, W = cv2.findTransformECC(g0, g1, W, cv2.MOTION_HOMOGRAPHY,
-                                    (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 100, 1e-5), reg, 5)
+        cc, Wf = _ecc(clean, cur, H, 0.5, np.eye(3))
     except cv2.error:
-        return cur
-    Wf = np.linalg.inv(S) @ W.astype(np.float64) @ S
+        pass
+    if cc < 0.9:
+        # bigger move (e.g. the board turned): go coarse to fine
+        try:
+            _, W1 = _ecc(clean, cur, H, 0.25, np.eye(3))
+            c2, W2 = _ecc(clean, cur, H, 0.5, W1)
+            if c2 > cc:
+                cc, Wf = c2, W2
+        except cv2.error:
+            pass
     out = cv2.warpPerspective(cur, Wf, (cur.shape[1], cur.shape[0]), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REPLICATE)
     # lighting/auto-exposure drifts between frames: divide out a smooth per-channel gain field
     sm = 0.125
@@ -26,16 +41,16 @@ def align(clean, cur, H, scale=0.5):
     b = cv2.resize(out, None, fx=sm, fy=sm, interpolation=cv2.INTER_AREA).astype(np.float32) + 4
     ratio = np.dstack([cv2.medianBlur(np.clip(b[..., c] / a[..., c] * 64, 0, 255).astype(np.uint8), 9) for c in range(3)]).astype(np.float32) / 64
     ratio = cv2.GaussianBlur(cv2.resize(ratio, (cur.shape[1], cur.shape[0])), (0, 0), 8)
-    return np.clip(out.astype(np.float32) / np.maximum(ratio, 0.2), 0, 255).astype(np.uint8)
+    return np.clip(out.astype(np.float32) / np.maximum(ratio, 0.2), 0, 255).astype(np.uint8), Wf
 
-def dart_mask(clean, cur, H, thr=28):
-    cur = align(clean, cur, H)
+def dart_mask(clean, cur, H, thr=28, return_warp=False):
+    cur, Wf = align(clean, cur, H)
     d = cv2.absdiff(cv2.GaussianBlur(clean, (5, 5), 0), cv2.GaussianBlur(cur, (5, 5), 0)).max(axis=2)
     m = (d > thr).astype(np.uint8) * 255
     m &= board_region(H, m.shape, r=235)
     m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
-    return m, d
+    return (m, d, Wf) if return_warp else (m, d)
 
 def board_region(H, shape, r=230):
     t = np.linspace(0, 2 * np.pi, 180)
@@ -170,16 +185,19 @@ def score_px(H, tip):
 
 def detect(refs, frames, Hs):
     """refs/frames/Hs: dicts keyed by camera id. refs = frames with no new dart.
-    Returns dict(x_mm, y_mm, segment, ring, label, low_confidence) or None."""
-    cands = {}
+    Returns dict(x_mm, y_mm, segment, ring, label, low_confidence, H_after) or None.
+    H_after is the board calibration for the new frame (the board may have moved since the
+    reference); pass it in as Hs next time, with this frame as the new reference."""
+    cands, H_after = {}, {}
     for c in frames:
-        m, _ = dart_mask(refs[c], frames[c], Hs[c])
+        m, _, Wf = dart_mask(refs[c], frames[c], Hs[c], return_warp=True)
         cands[c] = find_darts(m, Hs[c])
+        H_after[c] = Wf @ Hs[c]
     f = fuse(cands, Hs)
     if not f:
-        return None
+        return {"label": "none", "H_after": H_after, "candidates": cands, "found": False}
     x, y, used = f
     seg, ring = board.score(x, y)
     return {"x_mm": float(x), "y_mm": float(y), "segment": seg, "ring": ring,
             "label": board.label(seg, ring), "low_confidence": bool(used.get("low_confidence")),
-            "candidates": cands}
+            "candidates": cands, "H_after": H_after, "found": True}

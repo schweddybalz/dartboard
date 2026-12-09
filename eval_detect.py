@@ -51,9 +51,13 @@ right = total = 0
 by_pos = {}
 
 
-def score(truth, n, frames, refs_now, pos=None):
+def score(truth, n, frames, refs_now, pos=None, track=False):
     global right, total
     res = detect.detect(refs_now, frames, Hs)
+    if track:                          # follow the board if it moved between frames
+        Hs.update(res["H_after"])
+    if not res["found"]:
+        res = None
     total += 1
     got = res["label"] if res else "none"
     ok = got == truth
@@ -105,7 +109,7 @@ if seq.exists():
         truth = Path(folder).name
         seen.add((truth, n))
         if prev is not None:
-            score(truth, n, frames, prev, pos)
+            score(truth, n, frames, prev, pos, track=True)
         prev = frames
 
 # 2) anything else: compare with the clean reference frame
