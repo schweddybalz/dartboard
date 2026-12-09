@@ -44,6 +44,34 @@ def board_region(H, shape, r=230):
     cv2.fillPoly(reg, [p], 255)
     return reg
 
+def dart_axis(pts, iters=150, tol=6.0):
+    """Robust line through a blob: RANSAC so a shadow or a wire stuck to the dart can't tilt it.
+    Returns (centre, unit direction pointing down the image, elongation, inlier mask)."""
+    rng = np.random.default_rng(1)
+    sub = pts if len(pts) <= 4000 else pts[rng.choice(len(pts), 4000, replace=False)]
+    best, best_n = None, -1
+    for _ in range(iters):
+        a, b = sub[rng.choice(len(sub), 2, replace=False)]
+        v = b - a; L = np.hypot(*v)
+        if L < 10: continue
+        nrm = np.array([-v[1], v[0]]) / L
+        n_in = (np.abs((sub - a) @ nrm) < tol).sum()
+        if n_in > best_n: best, best_n = (a, nrm), n_in
+    if best is None:
+        inl = np.ones(len(pts), bool)
+    else:
+        a, nrm = best
+        # widen to the full dart width around that line
+        dist = np.abs((pts - a) @ nrm)
+        inl = dist < max(tol, np.percentile(dist[dist < 4 * tol], 90) if (dist < 4 * tol).any() else tol)
+    q = pts[inl]
+    mu = q.mean(0)
+    _, sv, Vt = np.linalg.svd(q - mu, full_matrices=False)
+    d = Vt[0]
+    if d[1] < 0: d = -d                             # axis points down the image, toward the board
+    elong = sv[0] / max(sv[1], 1e-6)
+    return mu, d, elong, inl
+
 def find_darts(mask, H, max_cands=3):
     """Candidate darts in one camera, best first: list of (tip_px, axis_dir, score)."""
     n, lab, stats, cent = cv2.connectedComponentsWithStats(mask)
@@ -54,16 +82,15 @@ def find_darts(mask, H, max_cands=3):
         if area < 150: continue
         ys, xs = np.nonzero(lab == i)
         pts = np.c_[xs, ys].astype(np.float64)
-        mu = pts.mean(0)
-        _, sv, Vt = np.linalg.svd(pts - mu, full_matrices=False)
-        elong = sv[0] / max(sv[1], 1e-6)
-        d = Vt[0]
-        if d[1] < 0: d = -d                         # axis points down the image, toward the board
+        mu, d, elong, inl = dart_axis(pts)
         if elong > 2.5 and abs(math.degrees(math.atan2(d[0], d[1]))) > 40:
             continue                                # long and lying flat: wire/edge residue, not a dart
+        # tip: the far "down" end of the pixels hugging the axis (a shadow that branches off
+        # sideways from the tip is ignored)
         t = (pts - mu) @ d
         perp = np.abs((pts - mu) @ np.array([-d[1], d[0]]))
-        near = perp <= np.percentile(perp, 60) + 2
+        band = min(np.percentile(perp[inl], 60) + 2, 8)
+        near = perp <= band
         tip = pts[np.argmax(np.where(near, t, -1e9))]
         x, y = int(round(tip[0])), int(round(tip[1]))
         on_board = 0 <= y < mask.shape[0] and 0 <= x < mask.shape[1] and reg[y, x] > 0
