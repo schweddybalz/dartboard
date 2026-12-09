@@ -31,6 +31,7 @@ refs = {c: cv2.imread(f"captures/clean/cam{c}_{ref}.jpg") for c in cams}
 # the board can get nudged: re-fit the calibration on the reference frames we're using
 for c in cams:
     Hs[c], _ = calib.recheck(refs[c], Hs[c])
+H_ref = dict(Hs)
 
 out_dir = Path("captures/debug/eval"); out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -97,6 +98,8 @@ if seq.exists():
             continue
         if folder == "clean":
             prev, pos = frames, 0
+            for c in cams:      # board can get nudged between rounds: re-fit on each clean frame
+                Hs[c], _ = calib.recheck(frames[c], Hs[c])
             continue
         pos += 1
         truth = Path(folder).name
@@ -106,6 +109,7 @@ if seq.exists():
         prev = frames
 
 # 2) anything else: compare with the clean reference frame
+Hs = dict(H_ref)
 for p in sorted(glob.glob("captures/darts/*/cam0_*.jpg")):
     truth = Path(p).parent.name
     n = p[-7:-4]

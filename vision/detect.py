@@ -72,6 +72,24 @@ def dart_axis(pts, iters=150, tol=6.0):
     elong = sv[0] / max(sv[1], 1e-6)
     return mu, d, elong, inl
 
+def extend_tip(mask, tip, d, band=4.0, gap=30, max_len=150):
+    """The thin steel point often shows up as a separate little blob below the barrel.
+    Walk on down the dart axis, hopping small gaps, and take the last changed pixel."""
+    ys, xs = np.nonzero(mask)
+    if not len(xs):
+        return tip
+    rel = np.c_[xs, ys] - tip
+    t = rel @ d
+    perp = np.abs(rel @ np.array([-d[1], d[0]]))
+    sel = (perp <= band) & (t > 0) & (t <= max_len)
+    t = np.sort(t[sel])
+    reach = 0.0
+    for v in t:
+        if v - reach > gap:
+            break
+        reach = v
+    return tip + d * reach
+
 def find_darts(mask, H, max_cands=3):
     """Candidate darts in one camera, best first: list of (tip_px, axis_dir, score)."""
     n, lab, stats, cent = cv2.connectedComponentsWithStats(mask)
@@ -95,9 +113,16 @@ def find_darts(mask, H, max_cands=3):
         x, y = int(round(tip[0])), int(round(tip[1]))
         on_board = 0 <= y < mask.shape[0] and 0 <= x < mask.shape[1] and reg[y, x] > 0
         if not on_board and math.hypot(*project(np.linalg.inv(H), [tip])[0]) > 200: continue
-        out.append((tip, d, area * min(elong, 8)))
-    out.sort(key=lambda c: -c[2])
-    return out[:max_cands]
+        sc = area * min(elong, 8)
+        group = [(tip, d, sc)]
+        # the thin steel point is often a separate faint blob below the barrel; offer the
+        # extended tip as an alternative and let the other camera decide which one is right
+        ext = extend_tip(mask, tip, d)
+        if np.hypot(*(ext - tip)) > 3:
+            group.append((ext, d, sc * 0.999))
+        out.append(group)
+    out.sort(key=lambda g: -g[0][2])
+    return [c for g in out[:max_cands] for c in g]
 
 def jacobian(H, p, e=0.5):
     """d(image px)/d(board mm) at board point p."""
@@ -116,7 +141,8 @@ def fuse(cands_by_cam, Hs, agree_mm=20.0):
     c0, c1 = cams[:2]
     s0 = [c[2] / cands_by_cam[c0][0][2] for c in cands_by_cam[c0]]
     s1 = [c[2] / cands_by_cam[c1][0][2] for c in cands_by_cam[c1]]
-    pairs = [(s0[i] + s1[j], i, j) for i, a in enumerate(pts[c0]) for j, b in enumerate(pts[c1])
+    pairs = [(s0[i] + s1[j] - 0.02 * np.linalg.norm(a - b), i, j)
+             for i, a in enumerate(pts[c0]) for j, b in enumerate(pts[c1])
              if np.linalg.norm(a - b) <= agree_mm]
     if pairs:
         _, i, j = max(pairs)
