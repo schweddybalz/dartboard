@@ -57,8 +57,12 @@ def init_cameras():
     return cams
 
 
+SEQUENCE = OUTPUT_DIR / "sequence.txt"
+
+
 def capture(cams, out_dir: Path, prefix: str):
-    """Capture one frame from each camera into out_dir."""
+    """Capture one frame from each camera into out_dir, and log it in capture order
+    (eval_detect.py uses the order to compare each dart with the frame just before it)."""
     out_dir.mkdir(parents=True, exist_ok=True)
     # Find next available index in this folder
     existing = list(out_dir.glob(f"cam0_*.jpg"))
@@ -67,6 +71,8 @@ def capture(cams, out_dir: Path, prefix: str):
         path = out_dir / f"cam{i}_{idx:03d}.jpg"
         cam.capture_file(str(path))
         print(f"    Saved {path}")
+    with open(SEQUENCE, "a") as f:
+        f.write(f"{out_dir.relative_to(OUTPUT_DIR)} {idx:03d}\n")
 
 
 def parse_label(raw: str) -> str | None:
@@ -117,6 +123,45 @@ def parse_label(raw: str) -> str | None:
     return None
 
 
+# ── Planned rounds: the tool picks the spots, you push darts in by hand ─────
+
+SEGMENTS = [20, 1, 18, 4, 13, 6, 10, 15, 2, 17, 3, 19, 7, 16, 8, 11, 14, 9, 12, 5]
+
+
+def plan_round(n=6):
+    """n targets spread around the board (no two close together), mostly doubles/triples."""
+    import random
+    off = random.randrange(20)
+    spots = [SEGMENTS[(off + round(k * 20 / n)) % 20] for k in range(n)]
+    labels = []
+    for seg in spots:
+        r = random.random()
+        labels.append(f"T{seg}" if r < 0.4 else f"D{seg}" if r < 0.8 else f"S{seg}")
+    if random.random() < 0.3:                       # sometimes swap one for a bull
+        labels[random.randrange(n)] = random.choice(["BULL", "BULLSEYE"])
+    return labels
+
+
+def planned_round(cams, clean_dir, darts_dir):
+    print("\nPlanned round. Board must be EMPTY now. Capturing clean frame...")
+    capture(cams, clean_dir, "clean")
+    for label in plan_round():
+        raw = input(f"\n  Push a dart into  {label:>8}  then Enter "
+                    f"(type a different label if it ended up elsewhere, 's' to skip, 'q' to stop): ").strip()
+        if raw.lower() == "q":
+            break
+        if raw.lower() == "s":
+            continue
+        if raw:
+            fixed = parse_label(raw)
+            if fixed is None:
+                print(f"  ⚠️  Couldn't parse '{raw}', skipping this one.")
+                continue
+            label = fixed
+        capture(cams, darts_dir / label, label)
+    print("\n  Round done. Pull all the darts out before the next round.")
+
+
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 def main():
@@ -136,13 +181,17 @@ def main():
     try:
         while True:
             print("\nOptions:")
-            print("  [c]  Capture clean frame (no darts)")
-            print("  [d]  Capture dart frame (will prompt for label)")
+            print("  [c]  Capture clean frame (no darts) - do this every time you pull the darts out")
+            print("  [d]  Capture dart frame (will prompt for label of the NEWEST dart)")
+            print("  [p]  Planned round: 6 spots picked for you, push darts in by hand")
             print("  [q]  Quit")
             choice = input("\n> ").strip().lower()
 
             if choice == "q":
                 break
+
+            elif choice == "p":
+                planned_round(cams, clean_dir, darts_dir)
 
             elif choice == "c":
                 print("Capturing clean frame...")
